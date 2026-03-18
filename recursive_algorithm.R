@@ -7,8 +7,11 @@
 library(mvtnorm)
 library(gganimate)
 library(rnaturalearth)
+library(sf)
 
-source("./covariates_nodt.r")
+load("./time_data.RData")
+load("./euclid_vec_sc2.RData")
+
 
 # Disable s2 processing to avoid self-intersection issues
 sf_use_s2(FALSE)
@@ -104,8 +107,6 @@ grid_land_df2_copy$Epi3 = with(grid_land_df2_copy,
 
 # --- Data Preparation --- #
 
-
-
 sites = as.matrix(
   time_data[, c("longitude", "latitude")]
 )
@@ -169,11 +170,8 @@ site_eras <- ifelse(time_data$x5000bp == 1, "5000BP",
                ifelse(time_data$x4_5000bp == 1, "4000BP", 
                  ifelse(time_data$x3200bp == 1, "3200BP", NA)))
 
-
-
-library(mvtnorm)
-
-build_migration_tree <- function(S, r0_idx, pred_list, site_eras, grid_coords, dt_g, Q, rho, p_min, K_max) {
+build_migration_tree <- function(S, r0_idx, pred_list, site_eras, grid_coords, 
+  dt_g, Q, rho, p_min, K_max, g_scale) {
   
   # 1. Setup Data Structures
   S_clean <- unname(matrix(as.numeric(as.matrix(S[, 1:2])), ncol = 2))
@@ -209,7 +207,7 @@ build_migration_tree <- function(S, r0_idx, pred_list, site_eras, grid_coords, d
         grad_H <- local_grad_2d(grid_coords$longitude, grid_coords$latitude, 
                                 current_potentials, v$loc[1], v$loc[2], h = 2)
         
-        m <- -grad_H$grad * dt_g
+        m <- -grad_H$grad * dt_g * g_scale
         target_mu <- v$loc + m
         
         # 4. Probability Calculations
@@ -217,12 +215,19 @@ build_migration_tree <- function(S, r0_idx, pred_list, site_eras, grid_coords, d
         diffs_U <- S_subset - rep(target_mu, each = nrow(S_subset))
         
         # dmvnorm gives raw weights (density)
-        weights <- dmvnorm(diffs_U, mean = c(0, 0), sigma = Q * dt_g)
+        weights <- dmvnorm(diffs_U, mean = c(0, 0), sigma = Q * dt_g, log = TRUE)
         
         if (sum(weights, na.rm = TRUE) == 0) next 
         
         # Normalize weights to get individual probabilities
-        probs <- weights / sum(weights)
+        #probs <- weights / sum(weights)
+        temp <- 1
+
+        # Use the Log-Sum-Exp trick to normalize safely
+        log_weights_scaled <- weights / temp
+        max_log <- max(log_weights_scaled) 
+        exp_weights <- exp(log_weights_scaled - max_log) # Shift for numerical stability
+        probs <- exp_weights / sum(exp_weights)
 
         # STORE: All individual probabilities found in this decision
         era_probs_collector[[current_era]] <- c(era_probs_collector[[current_era]], probs)
@@ -294,106 +299,134 @@ output <- build_migration_tree(
   pred_list = pred_list, 
   site_eras = site_eras, 
   grid_coords = grid_land_df2, 
-  dt_g = 1, Q = diag(2), rho = 1.05, p_min = 0.01, K_max = 1000
+  dt_g = 1, Q = diag(2), 
+  rho = 100, p_min = 1e-10, 
+  K_max = 1000, 
+  g_scale = 3.5
 )
 
-# Visualization Script
-par(mfrow = c(1, 3)) # One plot per era
+plot_migration_tree <- function(sim_output, all_sites, grid_data) {
+    # 1. Extract the tree from our list-based output
+    tree_nodes <- sim_output$tree
+    
+    # 2. Convert sites to data frame for plotting background points
+    all_sites_df <- as.data.frame(all_sites)
+    colnames(all_sites_df) <- c("x", "y")
 
-for (era in names(output$histograms)) {
-  # We use log10 to see the spread of probabilities clearly
-  # Adding a tiny constant to avoid log(0)
-  log_probs <- log10(output$histograms[[era]] + 1e-10)
-  
-  hist(log_probs, 
-       main = paste("Prob. Distribution:", era),
-       xlab = "log10(Probability)", 
-       col = "darkseagreen", 
-       border = "white",
-       breaks = 30)
-}
+    # 3. Create a robust lookup table using names
+    # This lets us find parent locations instantly
+    node_lookup <- list()
+    for(node in tree_nodes) {
+        node_lookup[[as.character(node$idx)]] <- node
+    }
 
-  hist(log10(output$histograms[["4000BP"]] + 1e-10), 
-       main = paste("Prob. Distribution:", era),
-       xlab = "log10(Probability)", 
-       col = "darkseagreen", 
-       border = "white",
-       xlim = c(-20, 10),
-       breaks = 30)
-
-
-
-
-
-# --- 5. Plotting --- #
-plot_migration_tree <- function(tree_nodes, all_sites) {
-    all_sites_df <- as.data.frame(all_sites); colnames(all_sites_df) <- c("x", "y")
-    node_lookup <- setNames(tree_nodes, sapply(tree_nodes, `[[`, "idx"))
-
+    # 4. Build the segments data frame
     segments <- do.call(rbind, lapply(tree_nodes, function(node) {
         if (is.null(node$parent_idx)) return(NULL)
+        
+        # Find the parent node in our lookup
         parent <- node_lookup[[as.character(node$parent_idx)]]
-        data.frame(x = parent$loc[1], y = parent$loc[2], xend = node$loc[1], 
-                   yend = node$loc[2], depth = node$depth, era = node$era,
-                   id = paste(parent$idx, node$idx, sep = "_"))
+        
+        if (is.null(parent)) return(NULL) # Safety check
+        
+        data.frame(
+            x     = parent$loc[1], 
+            y     = parent$loc[2], 
+            xend  = node$loc[1], 
+            yend  = node$loc[2], 
+            depth = node$depth, 
+            era   = node$era,
+            id    = paste(parent$idx, node$idx, sep = "_")
+        )
     }))
 
-    ggplot() +
+    # 5. Build the Plot
+    p <- ggplot() +
+        # Background: Africa Geography (Ensure 'africa' objects are loaded)
         geom_sf(data = africa, fill = "gray95", color = "gray80") +
-        geom_sf(data = africa_lakes, fill = "blue", color = "blue") +
+        geom_sf(data = africa_lakes, fill = "blue", color = "blue", alpha = 0.3) +
         geom_sf(data = africa_rivers, color = "blue") +
-        geom_contour_filled(
-        data = grid_land_df2_copy, aes(x = longitude, y = latitude, z = Epi3), 
-        alpha = 0.4, bins = 10) +
-        geom_point(data = all_sites_df, aes(x, y), color = "black", alpha = 0.2, size = 0.5) +
-        geom_segment(data = segments, aes(x=x, y=y, xend=xend, yend=yend, color=era),
-                     arrow = arrow(length = unit(0.12, "cm")), linewidth = 0.7) +
+        
+        # Environmental Layer (Epi3 as a background potential)
+        geom_contour_filled(data = grid_data, 
+                            aes(x = longitude, y = latitude, z = Epi3), 
+                            alpha = 0.5, bins = 8) +
+        
+        # The Language Sites (Background)
+        geom_point(data = all_sites_df, aes(x, y), color = "black", alpha = 0.15, size = 0.4) +
+        
+        # THE TREE: Migration Segments
+        geom_segment(data = segments, 
+                     aes(x=x, y=y, xend=xend, yend=yend, color=era),
+                     arrow = arrow(length = unit(0.10, "cm")), 
+                     linewidth = 0.5, alpha = 0.9) +
+        
+        # Aesthetics
+        scale_x_continuous(limits = c(5, 50)) +
+        scale_y_continuous(limits = c(-35, 8)) +
         scale_color_brewer(palette = "Set1", name = "Climate Era") +
-        labs(title = "Migration Tree: Temporal Transitions by Site Count",
-             subtitle = paste("Total Sites Reached:", length(tree_nodes)),
+        scale_fill_viridis_d(option = "mako", name = "Epi Potential") +
+        labs(title = "Probabilistic Migration Tree",
+             subtitle = paste("Total Sites Reached:", length(tree_nodes), 
+                              "| Branches Tracked by Era"),
              x = "Longitude", y = "Latitude") +
-        theme_minimal()
-  ggsave("./plot_tree.pdf", height = 8, width = 6)
+        theme_minimal() +
+        theme(legend.position = "right")
+
+    # Save and Return
+    ggsave("./plot_tree.pdf", plot = p, height = 8, width = 6)
 }
 
-plot_migration_tree(migration_tree, sites)
+plot_migration_tree(output, sites, grid_land_df2_copy)
 
 
 animate_migration_tree <- function(tree_nodes, all_sites) {
+
     # 1. Prepare data
     all_sites_df <- as.data.frame(all_sites)
     colnames(all_sites_df) <- c("x", "y")
-    node_lookup <- setNames(tree_nodes, sapply(tree_nodes, `[[`, "idx"))
+    
+    # Create a lookup for parent coordinates
+    node_lookup <- setNames(tree_nodes, sapply(tree_nodes, function(n) as.character(n$idx)))
 
     segments <- do.call(rbind, lapply(tree_nodes, function(node) {
         if (is.null(node$parent_idx)) return(NULL)
+        
+        # Pull parent info from lookup
         parent <- node_lookup[[as.character(node$parent_idx)]]
+        if (is.null(parent)) return(NULL) # Safety check
+        
         data.frame(
             x = parent$loc[1], y = parent$loc[2], 
             xend = node$loc[1], yend = node$loc[2], 
             depth = node$depth, 
-            era = node$era,
+            era = factor(node$era, levels = c("5000BP", "4000BP", "3200BP")),
             id = paste(parent$idx, node$idx, sep = "_")
         )
     }))
 
     # 2. Build the ggplot object
     anim_plot <- ggplot() +
+        # Assuming 'africa' sf object exists in your environment
         geom_sf(data = africa, fill = "gray95", color = "gray80") +
         geom_point(data = all_sites_df, aes(x, y), color = "black", alpha = 0.1, size = 0.5) +
-        # The key for animation: we map 'group' to 'id' to keep segments distinct
         geom_segment(data = segments, 
                      aes(x=x, y=y, xend=xend, yend=yend, color=era, group=id),
-                     arrow = arrow(length = unit(0.12, "cm")), 
+                     arrow = arrow(length = unit(0.15, "cm")), 
                      linewidth = 0.8) +
+        # Dynamic limits based on your data
+        coord_sf(xlim = c(min(all_sites_df$x)-1, max(all_sites_df$x)+1), 
+                 ylim = c(min(all_sites_df$y)-1, max(all_sites_df$y)+1)) +
+        scale_x_continuous(limits = c(5, 50)) +
+        scale_y_continuous(limits = c(-35, 8)) + 
         scale_color_brewer(palette = "Set1", name = "Climate Era") +
-        labs(title = "Migration Tree Growth: {closest_state} Steps",
-             subtitle = "Era: {current_frame}", # This is a placeholder, custom labels below
+        labs(title = "Migration Tree Growth",
+             subtitle = "Step (Depth): {closest_state}", 
              x = "Longitude", y = "Latitude") +
         theme_minimal() +
         # 3. Animation Settings
-        transition_states(depth, transition_length = 2, state_length = 1) +
-        shadow_mark(past = TRUE, future = FALSE) + # This keeps old arrows on screen
+        transition_states(depth, transition_length = 1, state_length = 2) +
+        shadow_mark(past = TRUE, future = FALSE) + 
         enter_fade()
 
     return(anim_plot)
@@ -402,7 +435,7 @@ animate_migration_tree <- function(tree_nodes, all_sites) {
 # --- Execution and Saving --- #
 
 # Generate the animation object
-my_animation <- animate_migration_tree(migration_tree, sites)
+my_animation <- animate_migration_tree(output$tree, sites)
 
 # Render the animation (you can adjust fps and duration for speed)
 rendered_anim <- animate(my_animation, 
@@ -415,71 +448,3 @@ rendered_anim <- animate(my_animation,
 # Save as GIF
 anim_save("./migration_tree_animation.gif", animation = rendered_anim)
 
-# --- Simulation Study --- #
-
-run_sim_summary <- function(rho_val) {
-  # Run the simulation
-  migration_tree <- build_migration_tree(
-    S = sites, r0_idx = 9, pred_list = pred_list, 
-    site_eras = site_eras, grid_coords = grid_land_df2, 
-    dt_g = 1, Q = diag(2), rho = rho_val, p_min = 0.01, K_max = 1000
-  )
-  
-  # Return metrics
-  n_nodes <- length(migration_tree)
-  return(data.frame(rho = rho_val, nodes = n_nodes, edges = n_nodes - 1))
-}
-
-
-rho_values <- c(1.0, 1.05, 1.1, 1.2)
-results_list <- lapply(rho_values, run_sim_summary)
-results_df <- do.call(rbind, results_list)
-
-# View the impact of rho on tree size
-print(results_df)
-
-n_sims <- 1000
-
-# Create a sequence of rho values to test
-rho_values <- 4#seq(2, 4.0, length.out = n_sims)
-
-sim_results <- data.frame(
-  Run = 1, #:n_sims, 
-  Rho = rho_values,
-  Nodes = 0, 
-  Max_Depth = 0, 
-  Avg_Children = 0
-)
-
-for (i in 1:n_sims) {
-  # Use the specific rho for this run
-  current_rho <- rho_values[i]
-  
-  current_tree <- build_migration_tree(
-    S = sites, r0_idx = 9, pred_list = pred_list, 
-    site_eras = site_eras, grid_coords = grid_land_df2, 
-    dt_g = 1, Q = diag(2), rho = current_rho, p_min = 0.01, K_max = 1000
-  )
-    
-  # 1. Total Nodes
-  sim_results$Nodes[i] <- length(current_tree)
-  
-  # 2. Max Depth
-  sim_results$Max_Depth[i] <- max(sapply(current_tree, function(x) x$depth))
-  
-  # 3. Branching Factor (Average children per non-leaf node)
-  parents <- sapply(current_tree, function(x) x$parent_idx)
-  parents <- unlist(parents) # Remove NULLs
-  
-  if (length(parents) > 0) {
-    parent_counts <- table(parents)
-    sim_results$Avg_Children[i] <- mean(parent_counts)
-  } else {
-    sim_results$Avg_Children[i] <- 0
-  }
-  
-  # Progress tracker every 100 runs
-  if (i %% 100 == 0) cat("Completed Run:", i, "| Rho:", round(current_rho, 2), "\n")
-}
-
-sim_results
